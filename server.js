@@ -84,17 +84,25 @@ app.get("/api/stream", async (req, res) => {
   // Fetch real English subtitles in the background
   const subtitles = await fetchSubtitles(id, type, s, e, baseUrl);
 
-  // If you host or connect a custom .m3u8 resolver API, set RESOLVER_API_URL in Render env vars.
-  // Example format expected: { streamUrl: "https://.../index.m3u8" }
   let streamUrl = null;
+  let streams = [];
   if (process.env.RESOLVER_API_URL) {
     try {
-      const resolverRes = await fetch(
-        `${process.env.RESOLVER_API_URL}?id=${id}&type=${type}&s=${s}&e=${e}`
-      );
+      const resolverBase = process.env.RESOLVER_API_URL.replace(/\/$/, "");
+      const resolverQuery =
+        type === "tv"
+          ? `${resolverBase}/resolve?id=${id}&type=tv&s=${s}&e=${e}`
+          : `${resolverBase}/resolve?id=${id}&type=movie`;
+
+      const resolverRes = await fetch(resolverQuery);
       if (resolverRes.ok) {
         const resolverData = await resolverRes.json();
-        streamUrl = resolverData.streamUrl || resolverData.url || null;
+        streams = resolverData?.resolvers?.vidlink?.playable_urls || [];
+        streamUrl =
+          streams[0]?.url ||
+          resolverData.streamUrl ||
+          resolverData.url ||
+          null;
       }
     } catch (err) {
       console.error("Resolver error:", err.message);
@@ -108,6 +116,7 @@ app.get("/api/stream", async (req, res) => {
       season: Number(s),
       episode: Number(e),
       streamUrl: null,
+      streams: [],
       subtitles,
       message: "No direct HLS resolver configured yet — falling back to iframe with subtitles ready.",
     });
@@ -119,6 +128,7 @@ app.get("/api/stream", async (req, res) => {
     season: Number(s),
     episode: Number(e),
     streamUrl,
+    streams,
     subtitles,
   });
 });
