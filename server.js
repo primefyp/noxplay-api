@@ -218,6 +218,40 @@ app.get("/api/sub", async (req, res) => {
   }
 });
 
+function extractResolverStreams(resolverData) {
+  const resolvers = resolverData?.resolvers;
+  if (!resolvers || typeof resolvers !== "object") return [];
+
+  const priority = ["hexa", "vixsrc", "rivestream", "vidrock", "lookmovie", "vidlink"];
+  const keys = [
+    ...priority.filter((k) => k in resolvers),
+    ...Object.keys(resolvers).filter((k) => !priority.includes(k)),
+  ];
+
+  const collected = [];
+  for (const key of keys) {
+    const block = resolvers[key];
+    const list = Array.isArray(block?.playable_urls) ? block.playable_urls : [];
+    for (const item of list) {
+      if (!item || typeof item.url !== "string" || !isSafeExternalUrl(item.url)) {
+        continue;
+      }
+      const referer =
+        item.headers?.Referer ||
+        item.headers?.referer ||
+        block?.referer ||
+        resolverData?.referer ||
+        "";
+      collected.push({
+        ...item,
+        resolver: key,
+        referer,
+      });
+    }
+  }
+  return collected;
+}
+
 // 3. Stream resolver endpoint (supports both ?id= and ?tmdbId=)
 app.get("/api/stream", async (req, res) => {
   const id = req.query.id || req.query.tmdbId;
@@ -245,12 +279,12 @@ app.get("/api/stream", async (req, res) => {
           : `${resolverBase}/resolve?id=${id}&type=movie`;
 
       const resolverRes = await fetch(resolverQuery, {
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(45000),
       });
       if (resolverRes.ok) {
         const resolverData = await resolverRes.json();
-        streams = resolverData?.resolvers?.vidlink?.playable_urls || [];
-        referer = resolverData?.resolvers?.vidlink?.referer || resolverData?.referer || "";
+        streams = extractResolverStreams(resolverData);
+        referer = streams[0]?.referer || resolverData?.referer || "";
         const rawStream =
           streams[0]?.url || resolverData.streamUrl || resolverData.url || null;
 
