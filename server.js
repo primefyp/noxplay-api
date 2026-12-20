@@ -4,89 +4,239 @@ const cors = require("cors");
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-app.use(cors());
+// Comma-separated origins in Render env, e.g.:
+// ALLOWED_ORIGINS=https://noxplay.pages.dev,https://everyplateph.pages.dev
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
 
-// 1. Silent wake-up endpoint (hit this on index.html load)
+app.disable("x-powered-by");
+
+app.use(
+  cors({
+    origin(origin, cb) {
+      if (!origin) return cb(null, true); // curl / health checks / same-origin
+      if (ALLOWED_ORIGINS.length === 0) return cb(null, true); // open until locked in Render env
+      if (ALLOWED_ORIGINS.includes(origin)) return cb(null, true);
+      return cb(new Error("Origin not allowed by CORS"));
+    },
+    methods: ["GET", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Range"],
+  })
+);
+
+// Lightweight in-memory rate limiter (per IP, per minute)
+const buckets = new Map();
+const RATE_LIMIT = Number(process.env.RATE_LIMIT_PER_MIN || 90);
+
+app.use((req, res, next) => {
+  if (req.path === "/ping") return next();
+  const ip =
+    req.headers["cf-connecting-ip"] ||
+    (req.headers["x-forwarded-for"] || "").split(",")[0].trim() ||
+    req.socket.remoteAddress ||
+    "unknown";
+  const now = Date.now();
+  const windowMs = 60_000;
+  let entry = buckets.get(ip);
+  if (!entry || now > entry.resetAt) {
+    entry = { count: 0, resetAt: now + windowMs };
+    buckets.set(ip, entry);
+  }
+  entry.count += 1;
+  if (entry.count > RATE_LIMIT) {
+    return res.status(429).json({ error: "Too many requests. Slow down a bit." });
+  }
+  next();
+});
+
+// SSRF & protocol guard for /api/sub and /api/proxy
+function isSafeExternalUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host === "metadata.google.internal"
+  ) {
+    return false;
+  }
+
+  // Block IPv4 loopback, RFC1918 private, link-local / cloud metadata, CGNAT
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [a, b] = ipv4Match.slice(1).map(Number);
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 169 && b === 254) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return false;
+    }
+  }
+
+  // Block IPv6 loopback, ULA, link-local, IPv4-mapped
+  if (
+    host === "::1" ||
+    host.startsWith("fc") ||
+    host.startsWith("fd") ||
+    host.startsWith("fe80:") ||
+    host.startsWith("::ffff:")
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+function getBaseUrl(req) {
+  const proto = (req.headers["x-forwarded-proto"] || req.protocol || "https")
+    .split(",")[0]
+    .trim();
+  const host = req.get("host");
+  return `${proto}://${host}`;
+}
+
+function rewriteM3u8(manifestText, manifestUrl, baseUrl, referer) {
+  const refParam = referer ? `&referer=${encodeURIComponent(referer)}` : "";
+  return manifestText
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+
+      // Rewrite URI="..." inside HLS tags (e.g. EXT-X-KEY, EXT-X-MAP)
+      if (trimmed.startsWith("#")) {
+        return line.replace(/URI="([^"]+)"/g, (_, uri) => {
+          try {
+            const abs = new URL(uri, manifestUrl).toString();
+            if (!isSafeExternalUrl(abs)) return `URI="${uri}"`;
+            return `URI="${baseUrl}/api/proxy?url=${encodeURIComponent(abs)}${refParam}"`;
+          } catch {
+            return `URI="${uri}"`;
+          }
+        });
+      }
+
+      // Rewrite segment & child playlist URLs
+      try {
+        const abs = new URL(trimmed, manifestUrl).toString();
+        if (!isSafeExternalUrl(abs)) return line;
+        return `${baseUrl}/api/proxy?url=${encodeURIComponent(abs)}${refParam}`;
+      } catch {
+        return line;
+      }
+    })
+    .join("\n");
+}
+
+// 1. Silent wake-up endpoint
 app.get("/ping", (req, res) => {
   res.json({ status: "awake", timestamp: Date.now() });
 });
 
-// Helper: Convert SRT text to WebVTT format if needed
 function srtToVtt(srt) {
   return (
     "WEBVTT\n\n" +
-    srt
-      .replace(/\r+/g, "")
-      .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2")
+    srt.replace(/\r+/g, "").replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2")
   );
 }
 
-// Helper: Fetch English subtitles by TMDB ID (Wyzie Subs — free, no key needed)
 async function fetchSubtitles(id, type, s, e, baseUrl) {
   try {
     const query =
       type === "tv"
-        ? `https://sub.wyzie.ru/search?id=${id}&season=${s}&episode=${e}&language=en`
-        : `https://sub.wyzie.ru/search?id=${id}&language=en`;
+        ? `https://sub.wyzie.ru/search?id=${encodeURIComponent(id)}&season=${encodeURIComponent(s)}&episode=${encodeURIComponent(e)}&language=en`
+        : `https://sub.wyzie.ru/search?id=${encodeURIComponent(id)}&language=en`;
+
+    const headers = { "User-Agent": "Mozilla/5.0" };
+    if (process.env.WYZIE_API_KEY) {
+      headers["x-api-key"] = process.env.WYZIE_API_KEY;
+    }
 
     const res = await fetch(query, {
-      headers: { "User-Agent": "Mozilla/5.0" },
+      headers,
+      signal: AbortSignal.timeout(6000),
     });
     if (!res.ok) return [];
 
     const data = await res.json();
     if (!Array.isArray(data) || data.length === 0) return [];
 
-    // Return the top 3 English subtitle tracks
-    return data.slice(0, 3).map((sub, idx) => ({
-      label: idx === 0 ? "English (Auto)" : `English #${idx + 1}`,
-      lang: "en",
-      url: `${baseUrl}/api/sub?url=${encodeURIComponent(sub.url)}`,
-    }));
+    return data
+      .filter((sub) => sub && typeof sub.url === "string" && isSafeExternalUrl(sub.url))
+      .slice(0, 3)
+      .map((sub, idx) => ({
+        label: idx === 0 ? "English (Auto)" : `English #${idx + 1}`,
+        lang: "en",
+        url: `${baseUrl}/api/sub?url=${encodeURIComponent(sub.url)}`,
+      }));
   } catch (err) {
     console.error("Subtitle fetch failed:", err.message);
     return [];
   }
 }
 
-// 2. Subtitle proxy (converts SRT -> VTT automatically & bypasses CORS)
+// 2. Subtitle proxy (SRT -> VTT + SSRF guard)
 app.get("/api/sub", async (req, res) => {
   const targetUrl = req.query.url;
-  if (!targetUrl) return res.status(400).send("Missing subtitle url");
+  if (!targetUrl || !isSafeExternalUrl(targetUrl)) {
+    return res.status(400).send("Invalid or blocked subtitle url");
+  }
 
   try {
     const response = await fetch(targetUrl, {
       headers: { "User-Agent": "Mozilla/5.0" },
+      signal: AbortSignal.timeout(7000),
     });
-    let text = await response.text();
+    if (!response.ok) return res.status(502).send("Upstream subtitle error");
 
+    let text = await response.text();
     if (!text.trim().startsWith("WEBVTT")) {
       text = srtToVtt(text);
     }
 
     res.setHeader("Content-Type", "text/vtt; charset=utf-8");
-    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Cache-Control", "public, max-age=3600");
     res.send(text);
   } catch (err) {
     res.status(502).send("Subtitle proxy failed");
   }
 });
 
-// 3. Stream resolver endpoint
+// 3. Stream resolver endpoint (supports both ?id= and ?tmdbId=)
 app.get("/api/stream", async (req, res) => {
-  const { id, type = "movie", s = 1, e = 1 } = req.query;
-  if (!id) {
-    return res.status(400).json({ error: "Missing TMDB id parameter" });
+  const id = req.query.id || req.query.tmdbId;
+  const type = req.query.type === "tv" ? "tv" : "movie";
+  const s = Math.max(1, Number(req.query.s ?? req.query.season ?? 1) || 1);
+  const e = Math.max(1, Number(req.query.e ?? req.query.episode ?? 1) || 1);
+
+  if (!id || !/^\d+$/.test(String(id))) {
+    return res.status(400).json({ error: "Missing or invalid TMDB id parameter" });
   }
 
-  const baseUrl = `${req.protocol}://${req.get("host")}`;
-
-  // Fetch real English subtitles in the background
+  const baseUrl = getBaseUrl(req);
   const subtitles = await fetchSubtitles(id, type, s, e, baseUrl);
 
   let streamUrl = null;
   let streams = [];
-  if (process.env.RESOLVER_API_URL) {
+  let referer = "";
+
+  if (process.env.RESOLVER_API_URL && isSafeExternalUrl(process.env.RESOLVER_API_URL)) {
     try {
       const resolverBase = process.env.RESOLVER_API_URL.replace(/\/$/, "");
       const resolverQuery =
@@ -94,15 +244,20 @@ app.get("/api/stream", async (req, res) => {
           ? `${resolverBase}/resolve?id=${id}&type=tv&s=${s}&e=${e}`
           : `${resolverBase}/resolve?id=${id}&type=movie`;
 
-      const resolverRes = await fetch(resolverQuery);
+      const resolverRes = await fetch(resolverQuery, {
+        signal: AbortSignal.timeout(8000),
+      });
       if (resolverRes.ok) {
         const resolverData = await resolverRes.json();
         streams = resolverData?.resolvers?.vidlink?.playable_urls || [];
-        streamUrl =
-          streams[0]?.url ||
-          resolverData.streamUrl ||
-          resolverData.url ||
-          null;
+        referer = resolverData?.resolvers?.vidlink?.referer || resolverData?.referer || "";
+        const rawStream =
+          streams[0]?.url || resolverData.streamUrl || resolverData.url || null;
+
+        if (rawStream && isSafeExternalUrl(rawStream)) {
+          const refParam = referer ? `&referer=${encodeURIComponent(referer)}` : "";
+          streamUrl = `${baseUrl}/api/proxy?url=${encodeURIComponent(rawStream)}${refParam}`;
+        }
       }
     } catch (err) {
       console.error("Resolver error:", err.message);
@@ -113,8 +268,8 @@ app.get("/api/stream", async (req, res) => {
     return res.json({
       id,
       type,
-      season: Number(s),
-      episode: Number(e),
+      season: s,
+      episode: e,
       streamUrl: null,
       streams: [],
       subtitles,
@@ -125,36 +280,67 @@ app.get("/api/stream", async (req, res) => {
   res.json({
     id,
     type,
-    season: Number(s),
-    episode: Number(e),
+    season: s,
+    episode: e,
     streamUrl,
     streams,
     subtitles,
   });
 });
 
-// 4. General CORS & Referer proxy for .m3u8 playlists and segments
+// 4. Hardened proxy for .m3u8 playlists (rewritten) and media segments (with Range support)
 app.get("/api/proxy", async (req, res) => {
   const targetUrl = req.query.url;
-  if (!targetUrl) {
-    return res.status(400).send("Missing url parameter");
+  const referer = typeof req.query.referer === "string" ? req.query.referer : "";
+
+  if (!targetUrl || !isSafeExternalUrl(targetUrl)) {
+    return res.status(400).json({ error: "Invalid or blocked url parameter" });
+  }
+  if (referer && !isSafeExternalUrl(referer)) {
+    return res.status(400).json({ error: "Invalid referer parameter" });
   }
 
   try {
+    const upstreamHeaders = {
+      "User-Agent": "Mozilla/5.0",
+    };
+    if (referer) upstreamHeaders.Referer = referer;
+    if (req.headers.range) upstreamHeaders.Range = req.headers.range;
+
     const response = await fetch(targetUrl, {
-      headers: {
-        "User-Agent": "Mozilla/5.0",
-        Referer: req.query.referer || "",
-      },
+      headers: upstreamHeaders,
+      signal: AbortSignal.timeout(12000),
     });
 
     const contentType =
       response.headers.get("content-type") || "application/octet-stream";
-    res.setHeader("Content-Type", contentType);
-    res.setHeader("Access-Control-Allow-Origin", "*");
 
+    // Forward byte-range headers for direct MP4/video seeking
+    ["accept-ranges", "content-range", "content-length"].forEach((hdr) => {
+      const val = response.headers.get(hdr);
+      if (val) res.setHeader(hdr, val);
+    });
+
+    const isManifest =
+      contentType.includes("mpegurl") ||
+      contentType.includes("x-mpegurl") ||
+      new URL(targetUrl).pathname.endsWith(".m3u8");
+
+    if (isManifest) {
+      const manifestText = await response.text();
+      const rewritten = rewriteM3u8(manifestText, targetUrl, getBaseUrl(req), referer);
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8");
+      return res.status(response.status).send(rewritten);
+    }
+
+    // Reject HTML error pages masquerading as media
+    if (contentType.includes("text/html")) {
+      return res.status(502).json({ error: "Upstream returned HTML instead of media" });
+    }
+
+    res.setHeader("Content-Type", contentType);
     const buffer = await response.arrayBuffer();
-    res.status(response.status).send(Buffer.from(buffer));
+    return res.status(response.status).send(Buffer.from(buffer));
   } catch (err) {
     res.status(502).json({ error: "Proxy request failed", details: err.message });
   }
