@@ -6,9 +6,19 @@ const PORT = process.env.PORT || 3000;
 
 const RESOLVER_API_URL = (process.env.RESOLVER_API_URL || "").trim();
 const RESOLVER_TIMEOUT_MS = Number(process.env.RESOLVER_TIMEOUT_MS || 45000);
+const TMDB_API_KEY = (process.env.TMDB_API_KEY || "").trim();
+
+const TMDB_ALLOWED_PREFIXES = [
+  "/trending/",
+  "/movie/",
+  "/tv/",
+  "/discover/",
+  "/search/",
+  "/watch/providers/",
+];
 
 // Comma-separated origins in Render env, e.g.:
-// ALLOWED_ORIGINS=https://noxplay.pages.dev,https://everyplateph.pages.dev
+// ALLOWED_ORIGINS=https://noxplaytv.pages.dev,https://everyplateph.pages.dev
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "")
   .split(",")
   .map((s) => s.trim())
@@ -254,6 +264,51 @@ app.get("/ping", (req, res) => {
   res.json({ status: "awake", timestamp: Date.now() });
 });
 
+// 1b. TMDB proxy endpoint (keeps TMDB_API_KEY out of index.html)
+app.get("/api/tmdb", async (req, res) => {
+  if (!TMDB_API_KEY) {
+    return res.status(500).json({ error: "TMDB_API_KEY is not configured on server" });
+  }
+
+  const rawPath = String(req.query.path || "").trim();
+  if (
+    !rawPath.startsWith("/") ||
+    rawPath.includes("..") ||
+    !TMDB_ALLOWED_PREFIXES.some((prefix) => rawPath.startsWith(prefix))
+  ) {
+    return res.status(400).json({ error: "Invalid or disallowed TMDB path" });
+  }
+
+  const [cleanPath, rawQuery] = rawPath.split("?");
+  const target = new URL(`https://api.themoviedb.org/3${cleanPath}`);
+
+  if (rawQuery) {
+    for (const [k, v] of new URLSearchParams(rawQuery)) {
+      if (k !== "api_key") target.searchParams.set(k, v);
+    }
+  }
+
+  for (const [k, v] of Object.entries(req.query)) {
+    if (k !== "path" && k !== "api_key" && typeof v === "string") {
+      target.searchParams.set(k, v);
+    }
+  }
+  target.searchParams.set("api_key", TMDB_API_KEY);
+
+  try {
+    const response = await fetch(target.toString(), {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(8000),
+    });
+    const text = await response.text();
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Cache-Control", "public, max-age=300");
+    return res.status(response.status).send(text);
+  } catch (err) {
+    return res.status(502).json({ error: "TMDB proxy failed", details: err.message });
+  }
+});
+
 // 2. Subtitle proxy (SRT -> VTT + SSRF guard)
 app.get("/api/sub", async (req, res) => {
   const targetUrl = req.query.url;
@@ -423,5 +478,8 @@ app.listen(PORT, () => {
   console.log(`NoxPlay API running on port ${PORT}`);
   if (!RESOLVER_API_URL) {
     console.warn("RESOLVER_API_URL is not set.");
+  }
+  if (!TMDB_API_KEY) {
+    console.warn("TMDB_API_KEY is not set.");
   }
 });
